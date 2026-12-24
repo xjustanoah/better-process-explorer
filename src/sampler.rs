@@ -163,6 +163,7 @@ pub fn run(shared: Shared, rx: Receiver<Cmd>, interval: u64, notify: impl Fn()) 
 // --- Rohdaten aus NtQuerySystemInformation ---------------------------------
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct RawProc {
     next: u32,
     threads: u32,
@@ -202,6 +203,15 @@ struct RawProc {
     _other_bytes: i64,
 }
 const _: () = assert!(size_of::<RawProc>() == 0x100);
+
+/// Liest einen Wert an beliebiger Stelle. Windows richtet die Einträge nicht in jeder
+/// Variante auf 8 Byte aus, ein direkter Zugriff wäre dann nicht erlaubt.
+///
+/// # Safety
+/// `base + off` bis `base + off + size_of::<T>()` muss im gefüllten Puffer liegen.
+unsafe fn peek<T: Copy>(base: *const u8, off: usize) -> T {
+    unsafe { base.add(off).cast::<T>().read_unaligned() }
+}
 
 const THREAD: usize = 0x50;
 const THREAD_EXT: usize = 0x88;
@@ -333,7 +343,7 @@ impl Sampler {
         let (mut off, mut named, mut any) = (0usize, 0, false);
         loop {
             // SAFETY: wie in `processes`.
-            let raw = unsafe { &*base.add(off).cast::<RawProc>() };
+            let raw = &unsafe { peek::<RawProc>(base, off) };
             if !raw.name.is_null() {
                 let name_at = (raw.name as usize).wrapping_sub(base as usize + off);
                 let threads_end = size_of::<RawProc>() + raw.threads as usize * THREAD_EXT;
@@ -341,8 +351,10 @@ impl Sampler {
                     return false;
                 }
                 // SAFETY: der Anhang liegt laut Prüfung davor vollständig im Eintrag.
-                let disk = unsafe { base.add(off + threads_end).cast::<[u64; 2]>().read_unaligned() };
-                any |= disk[0] + disk[1] > 0;
+                let disk = unsafe {
+                    [peek::<u64>(base, off + threads_end), peek::<u64>(base, off + threads_end + 8)]
+                };
+                any |= disk[0] > 0 || disk[1] > 0;
                 named += 1;
             }
             if raw.next == 0 {
@@ -420,7 +432,7 @@ impl Sampler {
         let mut off = 0usize;
         loop {
             // SAFETY: Windows hat den Puffer gefüllt, `next` verkettet die Einträge.
-            let raw = unsafe { &*base.add(off).cast::<RawProc>() };
+            let raw = &unsafe { peek::<RawProc>(base, off) };
             let threads_at = off + size_of::<RawProc>();
             let ext_at = threads_at + raw.threads as usize * thread_size;
 
@@ -429,10 +441,7 @@ impl Sampler {
                 let (read, write) = if !self.full {
                     (raw.read_bytes as u64, raw.write_bytes as u64)
                 } else if raw.next == 0 || ext_at + DISK_EXT <= off + raw.next as usize {
-                    unsafe {
-                        let d = base.add(ext_at).cast::<u64>();
-                        (*d, *d.add(1))
-                    }
+                    unsafe { (peek::<u64>(base, ext_at), peek::<u64>(base, ext_at + 8)) }
                 } else {
                     (0, 0)
                 };
@@ -450,14 +459,15 @@ impl Sampler {
                 let suspended = raw.threads > 0
                     && (0..raw.threads as usize).all(|i| unsafe {
                         let t = base.add(threads_at + i * thread_size);
-                        *t.add(68).cast::<u32>() == 5 && *t.add(72).cast::<u32>() == 5
+                        peek::<u32>(t, 68) == 5 && peek::<u32>(t, 72) == 5
                     });
                 let name = if raw.name.is_null() {
                     "System".to_owned()
                 } else {
-                    String::from_utf16_lossy(unsafe {
-                        std::slice::from_raw_parts(raw.name, raw.name_len as usize / 2)
-                    })
+                    let chars = (0..raw.name_len as usize / 2)
+                        .map(|i| unsafe { peek::<u16>(raw.name.cast(), i * 2) })
+                        .collect::<Vec<_>>();
+                    String::from_utf16_lossy(&chars)
                 };
                 out.push(Proc {
                     pid: key.pid,
