@@ -425,17 +425,10 @@ impl App {
                 "RAM",
                 RAM,
                 whole_percent(m.used as f64 / m.total.max(1) as f64 * 100.0),
-                if self.set.show_hidden && rect.width() < 1080.0 {
-                    trf!("{} versteckt", "{} hidden", bytes(m.hidden as f64))
-                } else if self.set.show_hidden {
-                    trf!(
-                        "{} belegt · {} versteckt",
-                        "{} in use · {} hidden",
-                        bytes(m.used as f64),
-                        bytes(m.hidden as f64)
-                    )
+                if rect.width() < 1080.0 {
+                    trf!("{} von {}", "{} of {}", bytes(m.used as f64), bytes(m.total as f64))
                 } else {
-                    trf!("{} von {} belegt", "{} of {} in use", bytes(m.used as f64), bytes(m.total as f64))
+                    trf!("{} belegt von {}", "{} in use of {}", bytes(m.used as f64), bytes(m.total as f64))
                 },
                 &h.ram,
                 m.total as f32,
@@ -486,7 +479,11 @@ impl App {
             let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || on, 0.14);
             let p = ui.painter_at(r);
             glass(&p, r, 14, 1.0 + 0.5 * t);
-            let plot = Rect::from_min_max(pos2(r.left() + 1.0, r.top() + 46.0), r.max - vec2(1.0, 6.0));
+            let second = (metric == Metric::Ram && self.set.show_hidden)
+                .then(|| trf!("{} versteckt", "{} hidden", bytes(m.hidden as f64)));
+            // Mit zweiter Textzeile beginnt der Verlauf tiefer, damit die Linie nicht durch den Text läuft.
+            let plot_top = if second.is_some() { 66.0 } else { 46.0 };
+            let plot = Rect::from_min_max(pos2(r.left() + 1.0, r.top() + plot_top), r.max - vec2(1.0, 6.0));
             area(&p.with_clip_rect(r.shrink(1.0)), plot, data, max, alpha(color, 0.75), 0.30);
             if on {
                 p.rect_stroke(r, 14, Stroke::new(1.4, alpha(color, 0.9)), StrokeKind::Inside);
@@ -521,6 +518,17 @@ impl App {
                 TEXT2,
                 w - 28.0,
             );
+            if let Some(second) = second {
+                text(
+                    &p,
+                    pos2(r.left() + 14.0, r.top() + 58.0),
+                    Align2::LEFT_CENTER,
+                    second,
+                    font(11.5),
+                    TEXT2,
+                    w - 28.0,
+                );
+            }
             if resp.clicked() {
                 self.panel = if on { None } else { Some(metric) };
             }
