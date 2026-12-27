@@ -16,7 +16,11 @@ use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-pub const ICON: usize = 32;
+/// Programm-Icon als RGBA-Pixel. Windows liefert es passend zur Skalierung: 32×32 bei 100 %, 48×48 bei 150 %.
+pub struct Icon {
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
+}
 
 #[derive(Default)]
 pub struct Info {
@@ -37,8 +41,8 @@ pub struct Info {
 #[derive(Default)]
 pub struct Store {
     pub info: HashMap<Key, Arc<Info>>,
-    /// RGBA-Pixel je Programmpfad, 32×32.
-    pub icons: HashMap<String, Arc<Vec<u8>>>,
+    /// Icon je Programmpfad.
+    pub icons: HashMap<String, Arc<Icon>>,
     /// PID → Anzeigenamen der Windows-Dienste darin.
     pub services: HashMap<u32, Vec<String>>,
 }
@@ -97,9 +101,9 @@ pub fn run(shared: Shared, store: SharedStore, notify: impl Fn()) {
                 info.company = company;
                 info.system = path.to_lowercase().starts_with(&windir);
                 if !store.lock().unwrap().icons.contains_key(path)
-                    && let Some(px) = icon(path)
+                    && let Some(icon) = icon(path)
                 {
-                    store.lock().unwrap().icons.insert(path.clone(), Arc::new(px));
+                    store.lock().unwrap().icons.insert(path.clone(), Arc::new(icon));
                 }
             } else {
                 info.system = true;
@@ -240,8 +244,8 @@ fn version_info(path: &str, flags: u32) -> (Option<String>, Option<String>) {
     }
 }
 
-/// Programm-Icon als RGBA-Pixel.
-fn icon(path: &str) -> Option<Vec<u8>> {
+/// Programm-Icon in der Größe, die Windows für die aktuelle Skalierung vorsieht.
+fn icon(path: &str) -> Option<Icon> {
     unsafe {
         let mut fi: SHFILEINFOW = std::mem::zeroed();
         let ok = SHGetFileInfoW(
@@ -254,38 +258,53 @@ fn icon(path: &str) -> Option<Vec<u8>> {
         if ok == 0 || fi.hIcon.is_null() {
             return None;
         }
+        let icon = icon_pixels(fi.hIcon);
+        DestroyIcon(fi.hIcon);
+        icon
+    }
+}
+
+/// Liest ein Icon vollständig aus, egal wie groß es ist.
+///
+/// # Safety
+/// `icon` muss ein gültiges Icon-Handle sein.
+unsafe fn icon_pixels(icon: HICON) -> Option<Icon> {
+    unsafe {
         let mut ii: ICONINFO = std::mem::zeroed();
-        let has_info = GetIconInfo(fi.hIcon, &mut ii) != 0;
-        let mut px = vec![0u8; ICON * ICON * 4];
+        if GetIconInfo(icon, &mut ii) == 0 {
+            return None;
+        }
+        let mut bm: BITMAP = std::mem::zeroed();
+        let mut rgba = Vec::new();
         let mut lines = 0;
-        if has_info && !ii.hbmColor.is_null() {
+        if !ii.hbmColor.is_null()
+            && GetObjectW(ii.hbmColor.cast(), size_of::<BITMAP>() as i32, (&raw mut bm).cast()) != 0
+        {
+            rgba = vec![0u8; bm.bmWidth as usize * bm.bmHeight as usize * 4];
             let mut bmi: BITMAPINFO = std::mem::zeroed();
             bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = ICON as i32;
-            bmi.bmiHeader.biHeight = -(ICON as i32);
+            bmi.bmiHeader.biWidth = bm.bmWidth;
+            bmi.bmiHeader.biHeight = -bm.bmHeight;
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
             let dc = GetDC(std::ptr::null_mut());
-            lines = GetDIBits(dc, ii.hbmColor, 0, ICON as u32, px.as_mut_ptr().cast(), &mut bmi, 0);
+            lines = GetDIBits(dc, ii.hbmColor, 0, bm.bmHeight as u32, rgba.as_mut_ptr().cast(), &mut bmi, 0);
             ReleaseDC(std::ptr::null_mut(), dc);
         }
-        if has_info {
-            DeleteObject(ii.hbmColor.cast());
-            DeleteObject(ii.hbmMask.cast());
-        }
-        DestroyIcon(fi.hIcon);
+        DeleteObject(ii.hbmColor.cast());
+        DeleteObject(ii.hbmMask.cast());
         if lines == 0 {
             return None;
         }
         // Alte Icons haben keinen Alphakanal.
-        let opaque = px.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
-        for p in px.as_chunks_mut::<4>().0 {
+        let opaque = rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+        for p in rgba.as_chunks_mut::<4>().0 {
             p.swap(0, 2);
             if opaque {
                 p[3] = 255;
             }
         }
-        Some(px)
+        Some(Icon { size: [bm.bmWidth as usize, bm.bmHeight as usize], rgba })
     }
 }
 
@@ -480,4 +499,33 @@ pub fn explain(exe: &str) -> Option<&'static str> {
         "betterprocessexplorer.exe" => tr("Dieses Programm.", "This program."),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Größen, die Windows bei 100 bis 300 % Skalierung liefert.
+    #[test]
+    fn reads_whole_icon_at_every_scale() {
+        let file = wide(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.ico"));
+        for size in [32, 40, 48, 56, 64, 72, 80, 96] {
+            let icon = unsafe {
+                let h =
+                    LoadImageW(std::ptr::null_mut(), file.as_ptr(), IMAGE_ICON, size, size, LR_LOADFROMFILE);
+                assert!(!h.is_null(), "{size}");
+                let icon = icon_pixels(h).unwrap();
+                DestroyIcon(h);
+                icon
+            };
+            let n = size as usize;
+            assert_eq!(icon.size, [n, n]);
+            assert_eq!(icon.rgba.len(), n * n * 4);
+            // Das Motiv ist punktsymmetrisch: Ist es rechts unten abgeschnitten, passen die Ränder nicht.
+            let seen = |x: usize, y: usize| icon.rgba[(y * n + x) * 4 + 3] > 127;
+            let filled: Vec<usize> = (0..n).filter(|&y| (0..n).any(|x| seen(x, y))).collect();
+            let (top, bottom) = (filled[0], n - 1 - filled[filled.len() - 1]);
+            assert!(top.abs_diff(bottom) <= 1, "{size}: oben {top}, unten {bottom}");
+        }
+    }
 }
