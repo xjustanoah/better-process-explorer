@@ -180,8 +180,8 @@ impl App {
         if let Some(t) = self.textures.get(path) {
             return Some(t.id());
         }
-        let px = st.icons.get(path)?;
-        let img = ColorImage::from_rgba_unmultiplied([info::ICON; 2], px);
+        let icon = st.icons.get(path)?;
+        let img = ColorImage::from_rgba_unmultiplied(icon.size, &icon.rgba);
         let t = ctx.load_texture(path, img, TextureOptions::LINEAR);
         let id = t.id();
         self.textures.insert(path.to_owned(), t);
