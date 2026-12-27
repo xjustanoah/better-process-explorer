@@ -1,6 +1,6 @@
 [package]
 name = "better-process-explorer"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Process explorer for Windows with a glass interface and a breakdown of hidden RAM"
 authors = ["xjustanoah"]
